@@ -17,6 +17,11 @@ Summaries
 
    ci
    pval
+   cluster_ci
+   cluster_pval
+   cluster_bootstrap_indices
+   cluster_bootstrap_record_indices
+   bootstrap_indices_cluster
 
 Functions
 =========

@@ -8,7 +8,7 @@ lies satisfies some criteria, e.g. lies in some interval."""
 from __future__ import absolute_import, division, print_function, annotations
 
 from math import ceil, sqrt, erf
-from typing import Sequence, cast, overload
+from typing import Sequence, cast, overload, NamedTuple, List
 import sys
 
 import numpy as np
@@ -62,8 +62,14 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = (
     "ci",
     "pval",
+    "cluster_ci",
+    "cluster_bootstrap_ci",
+    "cluster_pval",
     "bootstrap_indices",
     "bootstrap_indices_independent",
+    "cluster_bootstrap_indices",
+    "cluster_bootstrap_record_indices",
+    "bootstrap_indices_cluster",
     "subsample_indices",
     "jackknife_indices",
     "bootstrap_indices_moving_block",
@@ -150,6 +156,141 @@ SeedType = Union[
     np.random.BitGenerator,
     np.random.Generator,
 ]
+ClusterLabelsType = Union[NDArrayAny, Sequence[Any], "pandas.Series"]
+ClusterWeighting = Literal["cluster", "record"]
+
+# Sentinel used to tell apart "weighting was not supplied" from an explicit
+# default, so the ``weighting`` / ``cluster_weighting`` aliases can coexist.
+_UNSET: Any = object()
+
+
+def _normalize_cluster_weighting(weighting: Any) -> ClusterWeighting:
+    """Normalize the cluster-weighting selector to ``"cluster"`` or ``"record"``.
+
+    ``"cluster"`` gives every sampled cluster (subject) equal total weight,
+    regardless of how many records it contains; ``"record"`` gives every
+    sampled record (visit) equal weight, so larger clusters contribute more.
+    A boolean is accepted with ``True`` meaning cluster-equal weighting.
+    """
+    if isinstance(weighting, bool):
+        return "cluster" if weighting else "record"
+    if isinstance(weighting, (int, np.integer)):
+        return "cluster" if int(weighting) != 0 else "record"
+    if isinstance(weighting, str):
+        key = weighting.strip().lower().replace("-", "_").replace(" ", "_")
+        aliases = {
+            "cluster": "cluster",
+            "clusters": "cluster",
+            "cluster_equal": "cluster",
+            "equal_cluster": "cluster",
+            "cluster_equal_weight": "cluster",
+            "cluster_equal_weighting": "cluster",
+            "cluster_weighted": "cluster",
+            "cluster_weights": "cluster",
+            "by_cluster": "cluster",
+            "per_cluster": "cluster",
+            "subject": "cluster",
+            "subjects": "cluster",
+            "by_subject": "cluster",
+            "group": "cluster",
+            "groups": "cluster",
+            "equal_group": "cluster",
+            "group_equal": "cluster",
+            "record": "record",
+            "records": "record",
+            "record_equal": "record",
+            "equal_record": "record",
+            "record_equal_weight": "record",
+            "record_equal_weighting": "record",
+            "record_weighted": "record",
+            "record_weights": "record",
+            "by_record": "record",
+            "per_record": "record",
+            "observation": "record",
+            "observations": "record",
+            "observation_equal": "record",
+            "row": "record",
+            "rows": "record",
+            "equal_rows": "record",
+        }
+        if key in aliases:
+            return cast(ClusterWeighting, aliases[key])
+        if (
+            key.startswith("cluster")
+            or key.startswith("subject")
+            or key.startswith("group")
+        ):
+            return "cluster"
+        if key.startswith(("record", "observation", "row")):
+            return "record"
+    raise ValueError(
+        "Invalid cluster weighting {!r}. Expected 'cluster' (each subject/cluster "
+        "weighted equally) or 'record' (each visit/record weighted equally).".format(
+            weighting
+        )
+    )
+
+
+def _ci_endpoints(
+    stat: NDArrayAny,
+    alphas: NDArrayFloat,
+    output: Literal["lowhigh", "errorbar"],
+    center: Any,
+) -> NDArrayAny:
+    """Select interval endpoints from a sorted bootstrap distribution.
+
+    Shared by the record-wise :func:`ci` path and the cluster path so that
+    percentile indexing, instability warnings and ``errorbar`` formatting
+    behave identically.  ``stat`` must already be sorted along axis 0.
+    """
+    n_samples = stat.shape[0]
+
+    nvals: NDArrayAny = np.round((n_samples - 1) * alphas)
+
+    oldnperr = np.seterr(invalid="ignore")
+    if np.any(np.isnan(nvals)):
+        warnings.warn(
+            "Some values were NaN; results are probably unstable "
+            + "(all values were probably equal)",
+            InstabilityWarning,
+            stacklevel=3,
+        )
+    if np.any(nvals == 0) or np.any(nvals == n_samples - 1):
+        warnings.warn(
+            "Some values used extremal samples; " + "results are probably unstable.",
+            InstabilityWarning,
+            stacklevel=3,
+        )
+    elif np.any(nvals < 10) or np.any(nvals >= n_samples - 10):
+        warnings.warn(
+            "Some values used top 10 low/high samples; " + "results may be unstable.",
+            InstabilityWarning,
+            stacklevel=3,
+        )
+    np.seterr(**oldnperr)
+
+    nvals = np.nan_to_num(nvals).astype("int")
+
+    if output == "lowhigh":
+        if nvals.ndim == 1:
+            # All nvals are the same. Simple broadcasting
+            out: NDArrayAny = stat[nvals]
+        else:
+            # Nvals are different for each data point. Not simple broadcasting.
+            # Each set of nvals along axis 0 corresponds to the data at the same
+            # point in other axes.
+            out = stat[(nvals, np.indices(nvals.shape)[1:].squeeze())]
+    elif output == "errorbar":
+        if nvals.ndim == 1:
+            out = np.abs(center - stat[nvals])[np.newaxis].T
+        else:
+            out = np.abs(
+                center - stat[(nvals, np.indices(nvals.shape)[1:])]
+            ).T.squeeze()
+    else:
+        raise ValueError("Output option {0} is not supported.".format(output))
+
+    return out
 
 
 @overload
@@ -166,6 +307,14 @@ def ci(
     return_dist: Literal[True],
     seed: SeedType = None,
     use_numba: bool = False,
+    clusters: Optional[ClusterLabelsType] = None,
+    weighting: Union[str, ClusterWeighting] = "cluster",
+    groups: Optional[ClusterLabelsType] = None,
+    group: Optional[ClusterLabelsType] = None,
+    cluster_ids: Optional[ClusterLabelsType] = None,
+    cluster_id: Optional[ClusterLabelsType] = None,
+    subjects: Optional[ClusterLabelsType] = None,
+    cluster: Optional[ClusterLabelsType] = None,
 ) -> "Tuple[NDArrayAny, NDArrayAny]": ...
 
 
@@ -183,6 +332,14 @@ def ci(
     return_dist: Literal[False] = False,
     seed: SeedType = None,
     use_numba: bool = False,
+    clusters: Optional[ClusterLabelsType] = None,
+    weighting: Union[str, ClusterWeighting] = "cluster",
+    groups: Optional[ClusterLabelsType] = None,
+    group: Optional[ClusterLabelsType] = None,
+    cluster_ids: Optional[ClusterLabelsType] = None,
+    cluster_id: Optional[ClusterLabelsType] = None,
+    subjects: Optional[ClusterLabelsType] = None,
+    cluster: Optional[ClusterLabelsType] = None,
 ) -> NDArrayAny: ...
 
 
@@ -200,6 +357,14 @@ def ci(
     return_dist: Literal[True],
     seed: SeedType = None,
     use_numba: bool = False,
+    clusters: Optional[ClusterLabelsType] = None,
+    weighting: Union[str, ClusterWeighting] = "cluster",
+    groups: Optional[ClusterLabelsType] = None,
+    group: Optional[ClusterLabelsType] = None,
+    cluster_ids: Optional[ClusterLabelsType] = None,
+    cluster_id: Optional[ClusterLabelsType] = None,
+    subjects: Optional[ClusterLabelsType] = None,
+    cluster: Optional[ClusterLabelsType] = None,
 ) -> Tuple[NDArrayAny, NDArrayAny]: ...
 
 
@@ -216,6 +381,14 @@ def ci(
     return_dist: Literal[False] = False,
     seed: SeedType = None,
     use_numba: bool = False,
+    clusters: Optional[ClusterLabelsType] = None,
+    weighting: Union[str, ClusterWeighting] = "cluster",
+    groups: Optional[ClusterLabelsType] = None,
+    group: Optional[ClusterLabelsType] = None,
+    cluster_ids: Optional[ClusterLabelsType] = None,
+    cluster_id: Optional[ClusterLabelsType] = None,
+    subjects: Optional[ClusterLabelsType] = None,
+    cluster: Optional[ClusterLabelsType] = None,
 ) -> NDArrayAny: ...
 
 
@@ -231,6 +404,14 @@ def ci(
     return_dist: Literal[False, True] = False,
     seed: SeedType = None,
     use_numba: bool = False,
+    clusters: Optional[ClusterLabelsType] = None,
+    weighting: Union[str, ClusterWeighting] = "cluster",
+    groups: Optional[ClusterLabelsType] = None,
+    group: Optional[ClusterLabelsType] = None,
+    cluster_ids: Optional[ClusterLabelsType] = None,
+    cluster_id: Optional[ClusterLabelsType] = None,
+    subjects: Optional[ClusterLabelsType] = None,
+    cluster: Optional[ClusterLabelsType] = None,
 ) -> Union[
     NDArrayAny,
     Tuple[NDArrayAny, NDArrayAny],
@@ -349,6 +530,35 @@ def ci(
     Efron, An Introduction to the Bootstrap. Chapman & Hall 1993
     """
 
+    # Cluster (whole-subject) resampling is a separate sampling distribution;
+    # route to the dedicated engine whenever cluster labels are supplied.  The
+    # original record-wise path below is untouched when no clusters are given.
+    cluster_labels = _resolve_cluster_labels(
+        clusters, groups, group, cluster_ids, cluster_id, subjects, cluster
+    )
+    if cluster_labels is not None:
+        if use_numba:
+            raise NotImplementedError(
+                "Numba acceleration is not implemented for cluster bootstrap."
+            )
+        if multi == "independent":
+            raise ValueError(
+                "multi='independent' cannot be combined with cluster resampling: "
+                "cluster labels link the rows of every data array."
+            )
+        return cluster_ci(
+            data,
+            cluster_labels,
+            statfunction=statfunction,
+            alpha=alpha,
+            n_samples=n_samples,
+            method=method,
+            output=output,
+            weighting=weighting,
+            return_dist=return_dist,
+            seed=seed,
+        )
+
     # Deal with the alpha values
     if isinstance(alpha, Iterable):
         alphas: "NDArrayFloat" = np.array(alpha)
@@ -453,50 +663,8 @@ def ci(
     else:
         raise ValueError("Method {0} is not supported.".format(method))
 
-    nvals: NDArrayAny = np.round((n_samples - 1) * avals)
-
-    oldnperr = np.seterr(invalid="ignore")
-    if np.any(np.isnan(nvals)):
-        warnings.warn(
-            "Some values were NaN; results are probably unstable "
-            + "(all values were probably equal)",
-            InstabilityWarning,
-            stacklevel=2,
-        )
-    if np.any(nvals == 0) or np.any(nvals == n_samples - 1):
-        warnings.warn(
-            "Some values used extremal samples; " + "results are probably unstable.",
-            InstabilityWarning,
-            stacklevel=2,
-        )
-    elif np.any(nvals < 10) or np.any(nvals >= n_samples - 10):
-        warnings.warn(
-            "Some values used top 10 low/high samples; " + "results may be unstable.",
-            InstabilityWarning,
-            stacklevel=2,
-        )
-    np.seterr(**oldnperr)
-
-    nvals = np.nan_to_num(nvals).astype("int")
-
-    if output == "lowhigh":
-        if nvals.ndim == 1:
-            # All nvals are the same. Simple broadcasting
-            out: NDArrayAny = stat[nvals]
-        else:
-            # Nvals are different for each data point. Not simple broadcasting.
-            # Each set of nvals along axis 0 corresponds to the data at the same
-            # point in other axes.
-            out = stat[(nvals, np.indices(nvals.shape)[1:].squeeze())]
-    elif output == "errorbar":
-        if nvals.ndim == 1:
-            out = np.abs(statfunction(*tdata) - stat[nvals])[np.newaxis].T  # type: ignore
-        else:
-            out = np.abs(
-                statfunction(*tdata) - stat[(nvals, np.indices(nvals.shape)[1:])]  # type: ignore
-            ).T.squeeze()
-    else:
-        raise ValueError("Output option {0} is not supported.".format(output))
+    center: Any = cast(StatFunction, statfunction)(*tdata)
+    out = _ci_endpoints(stat, avals, output, center)
 
     if return_dist:
         return out, stat
@@ -864,3 +1032,663 @@ def pval(
         NumberOrArray,
         np.mean(pval_stat, axis=0),
     )
+
+
+# ---------------------------------------------------------------------------
+# Cluster (whole-subject / grouped) bootstrap
+# ---------------------------------------------------------------------------
+
+
+class _ClusterStructure(NamedTuple):
+    """Precomputed cluster membership for a long-format record table."""
+
+    unique_labels: NDArrayAny
+    coded: NDArrayAny
+    rows: Tuple[NDArrayAny, ...]
+    sizes: NDArrayAny
+    k: int
+    n: int
+
+
+def _resolve_cluster_labels(
+    *labels: Optional[ClusterLabelsType],
+) -> Optional[ClusterLabelsType]:
+    """Return the first non-None cluster-label argument under its common names."""
+    for label in labels:
+        if label is not None:
+            return label
+    return None
+
+
+def _prepare_clusters(
+    clusters: ClusterLabelsType,
+    n_records: Optional[int] = None,
+) -> _ClusterStructure:
+    """Validate cluster labels and build the per-cluster record-index arrays.
+
+    ``clusters`` has one entry per record along axis 0 of the data; equal
+    labels identify records (e.g. repeated visits of one subject) that must
+    always be resampled together.  Labels may be integers, strings or any
+    other sortable array-like values.
+    """
+    labels = np.asarray(clusters)
+    if labels.ndim != 1:
+        raise ValueError(
+            "Cluster labels must be a one-dimensional array with one label "
+            "per record; got an array with shape {}.".format(labels.shape)
+        )
+    if n_records is None:
+        n_records = int(labels.shape[0])
+    elif labels.shape[0] != n_records:
+        raise ValueError(
+            "Cluster labels have {} entries but the data has {} records along "
+            "axis 0; every record must belong to exactly one cluster.".format(
+                labels.shape[0], n_records
+            )
+        )
+
+    unique_labels, coded = np.unique(labels, return_inverse=True)
+    k = int(unique_labels.shape[0])
+    if k == 0:
+        raise ValueError("At least one cluster is required for cluster bootstrap.")
+
+    rows = tuple(np.flatnonzero(coded == c) for c in range(k))
+    sizes = np.array([row.shape[0] for row in rows], dtype=np.intp)
+    return _ClusterStructure(unique_labels, coded, rows, sizes, k, int(n_records))
+
+
+def cluster_bootstrap_indices(
+    clusters: ClusterLabelsType,
+    n_samples: int = 10000,
+    seed: SeedType = None,
+) -> Iterator[NDArrayAny]:
+    """Generate cluster-level bootstrap draw indices.
+
+    Given one cluster label per record (for example a subject identifier for
+    each follow-up visit), return a generator of arrays describing cluster
+    bootstrap samples.  Each yielded array has length ``K``, the number of
+    distinct clusters, and its entries are indices into the sorted unique
+    cluster labels (``0 .. K-1``).  Draw ``j`` selects the cluster at that
+    position; all records belonging to the selected cluster travel together.
+
+    This is the cluster-level sampling distribution primitive: the same
+    ``seed`` replays exactly the same sequence of cluster draws.  To obtain
+    indices into the original record axis (with whole clusters expanded),
+    use :func:`cluster_bootstrap_record_indices`.
+
+    Parameters
+    ----------
+    clusters: array_like, shape (N,)
+        Cluster (subject/group) label for each of the ``N`` records.
+    n_samples: int, optional
+        Number of cluster bootstrap samples to generate (default 10_000).
+    seed: int, array_like, SeedSequence, BitGenerator, Generator or None
+        Random seed/replay state, as for :func:`bootstrap_indices`.
+
+    Yields
+    ------
+    draw: ndarray, shape (K,)
+        Cluster positions drawn with replacement, one per cluster draw.
+    """
+    structure = _prepare_clusters(clusters)
+    rng = np.random.default_rng(seed=seed)
+    for _ in range(n_samples):
+        yield rng.integers(low=0, high=structure.k, size=(structure.k,))
+
+
+def bootstrap_indices_cluster(
+    clusters: ClusterLabelsType,
+    n_samples: int = 10000,
+    seed: SeedType = None,
+) -> Iterator[NDArrayAny]:
+    """Alias for :func:`cluster_bootstrap_indices`, named like the other
+    ``bootstrap_indices_*`` index generators."""
+    return cluster_bootstrap_indices(clusters, n_samples=n_samples, seed=seed)
+
+
+def cluster_bootstrap_record_indices(
+    data: DataType,
+    clusters: ClusterLabelsType,
+    n_samples: int = 10000,
+    seed: SeedType = None,
+) -> Iterator[NDArrayAny]:
+    """Generate record-axis indices for whole-cluster bootstrap samples.
+
+    Like :func:`cluster_bootstrap_indices`, but each yielded array is the
+    expanded index array into axis 0 of ``data``: for every one of the ``K``
+    drawn clusters, all of its record positions are concatenated (in the
+    cluster's original row order).  Cluster blocks are never split, so
+    within-cluster dependence is preserved.  Because cluster sizes may differ,
+    yielded arrays may have different lengths.
+
+    Parameters
+    ----------
+    data: array_like or tuple of array_like
+        The record table; only ``data.shape[0]`` (or the first array of a
+        tuple) is used to check the label length.
+    clusters: array_like, shape (N,)
+        Cluster label for each record.
+    n_samples: int, optional
+        Number of samples (default 10_000).
+    seed: seed type, optional
+        Random seed/replay state.
+
+    Yields
+    ------
+    indices: ndarray, shape (M,)
+        Record indices with whole clusters concatenated.
+    """
+    if isinstance(data, tuple):
+        tdata: Tuple[NDArrayAny, ...] = tuple(np.array(x) for x in data)
+    else:
+        tdata = (np.array(data),)
+    structure = _prepare_clusters(clusters, int(tdata[0].shape[0]))
+    rng = np.random.default_rng(seed=seed)
+    for _ in range(n_samples):
+        draws = rng.integers(low=0, high=structure.k, size=(structure.k,))
+        yield np.concatenate([structure.rows[int(d)] for d in draws])
+
+
+def _call_stat_with_weights(
+    statfunction: StatFunction,
+    args: Tuple[NDArrayAny, ...],
+    weights: NDArrayFloat,
+) -> Any:
+    """Call ``statfunction(*args, weights=weights)`` with a helpful error.
+
+    ``np.mean`` does not accept ``weights`` while ``np.average`` does; for the
+    common single-array mean statistic we transparently use ``np.average`` so
+    that cluster-equal weighting works with the library's default-style
+    ``np.mean`` as well.
+    """
+    if statfunction is np.mean and len(args) == 1:
+        return np.average(args[0], weights=weights)
+    try:
+        return statfunction(*args, weights=weights)
+    except TypeError as exc:
+        if "weights" in str(exc) or "unexpected keyword" in str(exc):
+            raise TypeError(
+                "Cluster weighting='cluster' requires statfunction to accept a "
+                "keyword argument 'weights' and return the weighted statistic "
+                "(np.average supports weights; a plain lambda such as "
+                "``lambda x: np.mean(x)`` does not). Use np.average, wrap the "
+                "statistic with weights support, or use weighting='record'."
+            ) from exc
+        raise
+
+
+def _cluster_replicate_stat(
+    statfunction: StatFunction,
+    tdata: Tuple[NDArrayAny, ...],
+    structure: _ClusterStructure,
+    draws: NDArrayAny,
+    weighting: ClusterWeighting,
+) -> Any:
+    """Evaluate the statistic on one whole-cluster bootstrap replicate.
+
+    For ``weighting="record"`` the drawn clusters are pooled and the
+    statistic is called on the pooled records directly, so every record has
+    equal weight and large clusters contribute more.
+
+    For ``weighting="cluster"`` each drawn cluster block receives per-record
+    weights ``1 / (K * size_of_cluster)``; each cluster draw then has total
+    weight ``1/K``, i.e. every sampled subject counts equally regardless of
+    its number of visits.  The weights sum to one, matching the ABC weight
+    convention.
+    """
+    record_index = np.concatenate([structure.rows[int(d)] for d in draws])
+    args = tuple(array[record_index] for array in tdata)
+
+    if weighting == "record":
+        return statfunction(*args)
+
+    k = structure.k
+    weights = np.concatenate(
+        [
+            np.full(
+                int(structure.sizes[int(d)]),
+                1.0 / (k * int(structure.sizes[int(d)])),
+                dtype=float,
+            )
+            for d in draws
+        ]
+    )
+    return _call_stat_with_weights(statfunction, args, weights)
+
+
+def _cluster_observed_stat(
+    statfunction: StatFunction,
+    tdata: Tuple[NDArrayAny, ...],
+    structure: _ClusterStructure,
+    weighting: ClusterWeighting,
+) -> Any:
+    """Evaluate the statistic on the observed data under the chosen weighting."""
+    if weighting == "record":
+        return statfunction(*tdata)
+
+    weights = np.empty(structure.n, dtype=float)
+    for c, row in enumerate(structure.rows):
+        weights[row] = 1.0 / (structure.k * int(structure.sizes[c]))
+    return _call_stat_with_weights(statfunction, tdata, weights)
+
+
+def _cluster_jackknife_stats(
+    statfunction: StatFunction,
+    tdata: Tuple[NDArrayAny, ...],
+    structure: _ClusterStructure,
+    weighting: ClusterWeighting,
+) -> NDArrayAny:
+    """Cluster-level leave-one-cluster-out jackknife statistics.
+
+    Each delete-one replicate removes every record of one cluster at once and
+    recomputes the statistic with the same weighting semantics as the bootstrap
+    distribution, so BCa acceleration follows the cluster sampling distribution.
+    """
+    jstat: List[Any] = []
+    for leave in range(structure.k):
+        kept_rows = [structure.rows[c] for c in range(structure.k) if c != leave]
+        keep_index = (
+            np.concatenate(kept_rows) if kept_rows else np.empty(0, dtype=np.intp)
+        )
+        args = tuple(array[keep_index] for array in tdata)
+
+        if weighting == "record":
+            jstat.append(statfunction(*args))
+            continue
+
+        k_kept = structure.k - 1
+        weights = np.concatenate(
+            [
+                np.full(
+                    int(structure.sizes[c]),
+                    1.0 / (k_kept * int(structure.sizes[c])),
+                    dtype=float,
+                )
+                for c in range(structure.k)
+                if c != leave
+            ]
+        )
+        jstat.append(_call_stat_with_weights(statfunction, args, weights))
+    return np.asarray(jstat)
+
+
+def _avals_bca_cluster(
+    tdata: Tuple[NDArrayAny, ...],
+    statfunction: StatFunction,
+    stat: NDArrayAny,
+    alphas: NDArrayFloat,
+    n_samples: int,
+    structure: _ClusterStructure,
+    weighting: ClusterWeighting,
+) -> NDArrayFloat:
+    """BCa adjusted percentiles using the cluster bootstrap distribution and
+    a cluster-level jackknife for the acceleration."""
+    # The statistic on the actual data, under the chosen weighting.
+    ostat = _cluster_observed_stat(statfunction, tdata, structure, weighting)
+
+    # The bias correction value, from the cluster bootstrap distribution.
+    z0 = nppf((1.0 * np.sum(stat < ostat, axis=0)) / n_samples)
+
+    jstat = _cluster_jackknife_stats(statfunction, tdata, structure, weighting)
+
+    jmean = np.mean(jstat, axis=0)
+    oldnperr = np.seterr(invalid="ignore")
+    # Acceleration value from leave-one-cluster-out jackknife.
+    a = np.sum((jmean - jstat) ** 3, axis=0) / (
+        6.0 * np.sum((jmean - jstat) ** 2, axis=0) ** 1.5
+    )
+    if np.any(np.isnan(a)):
+        a = np.atleast_1d(a)
+        nanind = np.nonzero(np.isnan(a))
+        warnings.warn(
+            "BCa acceleration values for clusters {} were undefined. \
+Statistic values were likely all equal. Affected CI will \
+be inaccurate.".format(nanind),
+            InstabilityWarning,
+            stacklevel=2,
+        )
+
+    zs = z0 + nppf(alphas).reshape(alphas.shape + (1,) * z0.ndim)
+
+    avals: NDArrayFloat = ncdf(z0 + zs / (1 - a * zs))
+    np.seterr(**oldnperr)
+
+    return avals
+
+
+def cluster_ci(
+    data: DataType,
+    clusters: Optional[ClusterLabelsType] = None,
+    statfunction: Optional[StatFunctionWithWeights] = None,
+    alpha: Union[float, Iterable[float]] = 0.05,
+    n_samples: int = 10000,
+    method: Literal["pi", "bca", "abc"] = "bca",
+    output: Literal["lowhigh", "errorbar"] = "lowhigh",
+    weighting: Any = _UNSET,
+    return_dist: bool = False,
+    seed: SeedType = None,
+    use_numba: bool = False,
+    groups: Optional[ClusterLabelsType] = None,
+    group: Optional[ClusterLabelsType] = None,
+    cluster_ids: Optional[ClusterLabelsType] = None,
+    cluster_id: Optional[ClusterLabelsType] = None,
+    subjects: Optional[ClusterLabelsType] = None,
+    cluster: Optional[ClusterLabelsType] = None,
+    cluster_weighting: Union[str, bool, None] = None,
+    **extra_kwargs: Any,
+) -> Union[NDArrayAny, Tuple[NDArrayAny, NDArrayAny]]:
+    """Cluster bootstrap confidence interval with whole-subject resampling.
+
+    Data are records (rows) that belong to clusters such as subjects with
+    repeated follow-up visits.  Instead of resampling individual records
+    (which breaks the correlation between visits of the same subject), this
+    resamples whole clusters: each bootstrap draw selects ``K`` clusters with
+    replacement (``K`` = number of distinct clusters), and every record of a
+    selected cluster is included together and in its original order.  The
+    within-cluster dependence is therefore preserved in every replicate, and
+    the interval (including the BCa bias and acceleration corrections) is
+    computed from this cluster-level sampling distribution; the BCa
+    acceleration uses a leave-one-cluster-out jackknife.
+
+    Two explicit statistical meanings are available via ``weighting``, and
+    they do not change when cluster sizes happen to differ:
+
+    * ``weighting="cluster"`` (default): cluster-equal-weight.  Every sampled
+      cluster contributes the same total weight, so a subject with two visits
+      and a subject with six visits each count once.  For ``np.average`` this
+      is the mean of the cluster means.  The statistic function must accept a
+      ``weights`` keyword (``np.average`` does; a plain ``lambda x:
+      np.mean(x)`` does not — use ``np.average`` or a weighted wrapper).
+    * ``weighting="record"``: record-equal-weight.  Drawn clusters are pooled
+      and the statistic is evaluated on the pooled records, so every visit
+      counts equally and larger clusters contribute more records.  Any
+      ordinary record-level ``statfunction`` works.
+
+    When all clusters have the same size the two weightings target the same
+    statistic for the mean (the numerical results differ only by floating-point
+    summation order).
+
+    Parameters
+    ----------
+    data: array_like, shape (N, ...) OR tuple of array_like all shape (N, ...)
+        The record table, delineated by axis 0.  A tuple is treated as
+        paired columns of the same record table (e.g. ``(x, y)``); all
+        arrays must have the same length ``N``.
+    clusters: array_like, shape (N,)
+        Cluster label for each record. Equal labels denote records that
+        belong to the same cluster and are resampled together.  May also be
+        passed via ``groups``, ``cluster_ids`` or ``subjects``.
+    statfunction: function, optional
+        Function applied to each bootstrap sample.  Defaults to
+        ``np.average``.  For ``weighting="cluster"`` it must accept a
+        ``weights`` keyword and return the weighted statistic.
+    alpha: float or iterable of float, optional
+        Tail probability (default 0.05, giving a 95% interval from
+        ``alpha/2`` and ``1-alpha/2``) or an iterable of desired
+        percentiles.
+    n_samples: int, optional
+        Number of cluster bootstrap samples (default 10_000).
+    method: {"pi", "bca"}, optional
+        Interval method: ``"pi"`` percentile interval or ``"bca"``
+        bias-corrected accelerated interval with cluster-level corrections
+        (default ``"bca"``).  ``"abc"`` is not supported for clusters.
+    output: {"lowhigh", "errorbar"}, optional
+        ``"lowhigh"`` (default) returns the interval endpoints;
+        ``"errorbar"`` returns absolute deviations from the observed
+        statistic for ``matplotlib.errorbar``.
+    weighting: {"cluster", "record"}, optional
+        Which unit receives equal weight (default ``"cluster"``).  Many
+        descriptive aliases and a boolean are accepted; see
+        :func:`_normalize_cluster_weighting`.  The ``cluster_weighting``
+        keyword is an alias for this parameter.
+    return_dist: bool, optional
+        If ``True``, return ``(interval, sorted_bootstrap_distribution)``.
+    seed: int, array_like, SeedSequence, BitGenerator, Generator or None
+        Random state for cluster draws.  The same seed and arguments replay
+        the identical cluster sampling sequence and interval.
+    use_numba: bool, optional
+        Not supported for cluster bootstrap; raises ``NotImplementedError``
+        if ``True``.
+    groups, cluster_ids, subjects: array_like, optional
+        Alternative keyword names for ``clusters``.
+
+    Returns
+    -------
+    confidences: ndarray
+        The interval endpoints (or errorbar deviations) at the requested
+        alpha(s).
+    bootstrap_distribution: ndarray, optional
+        The sorted cluster bootstrap distribution, returned only when
+        ``return_dist=True``.
+
+    Examples
+    --------
+    Repeated visits for several subjects with unequal numbers of visits::
+
+        >>> import numpy as np
+        >>> import scikits.bootstrap as boot
+        >>> subjects = np.array([0, 0, 1, 1, 1, 2, 2])
+        >>> values = np.array([1.0, 1.2, 3.0, 3.1, 2.9, 5.0, 5.2])
+        >>> boot.cluster_ci(values, subjects, method="pi", seed=1)  # doctest: +SKIP
+        array([...])
+
+    Cluster-equal versus record-equal weighting make different estimands
+    explicit when follow-up counts differ::
+
+        >>> boot.cluster_ci(values, subjects, weighting="cluster", seed=1)  # doctest: +SKIP
+        >>> boot.cluster_ci(values, subjects, weighting="record", seed=1)  # doctest: +SKIP
+
+    The same cluster engine is reachable through :func:`ci`::
+
+        >>> boot.ci(values, clusters=subjects, method="pi", seed=1)  # doctest: +SKIP
+
+    References
+    ----------
+    Efron, B. and Tibshirani, R. J. (1993), *An Introduction to the
+    Bootstrap*, Chapman & Hall.  Cluster bootstrap / block resampling for
+    correlated groups; the BCa corrections are applied at the cluster level.
+    """
+    if use_numba:
+        raise NotImplementedError(
+            "Numba acceleration is not implemented for cluster bootstrap."
+        )
+
+    labels = _resolve_cluster_labels(
+        clusters, groups, group, cluster_ids, cluster_id, subjects, cluster
+    )
+    if labels is None:
+        raise TypeError(
+            "cluster_ci() requires cluster labels with one label per record "
+            "(identical labels mark rows of the same subject/cluster); pass "
+            "them as the second positional argument or via clusters=, groups=, "
+            "cluster_ids= or subjects=."
+        )
+
+    # Accept a few alternative spellings of the weighting selector and the
+    # ci-only knobs that have no cluster-specific meaning.
+    extra_weighting: Any = _UNSET
+    for key, value in extra_kwargs.items():
+        if key in (
+            "weight",
+            "weights",
+            "weight_type",
+            "weight_mode",
+            "equal_weights",
+            "cluster_equal_weight",
+            "cluster_weights",
+        ):
+            if extra_weighting is not _UNSET:
+                raise TypeError("Only one cluster-weighting selector may be given.")
+            extra_weighting = value
+        elif key == "epsilon":
+            # Only used by the ABC method, which cluster bootstrap does not support.
+            continue
+        elif key == "multi":
+            if value == "independent":
+                raise ValueError(
+                    "multi='independent' cannot be combined with cluster "
+                    "resampling: cluster labels link the rows of every array."
+                )
+            # "paired"/True/None: tuple arrays are paired columns of one table.
+            continue
+        else:
+            raise TypeError(
+                "cluster_ci() got an unexpected keyword argument {!r}.".format(key)
+            )
+
+    selected_weighting: Any = "cluster"
+    for candidate in (weighting, cluster_weighting, extra_weighting):
+        if candidate is not _UNSET and candidate is not None:
+            selected_weighting = candidate
+            break
+    weighting_mode = _normalize_cluster_weighting(selected_weighting)
+
+    # Deal with the alpha values (same convention as ci).
+    if isinstance(alpha, Iterable):
+        alphas: NDArrayFloat = np.array(alpha, dtype=float)
+    else:
+        alphas = np.array([alpha / 2, 1 - alpha / 2], dtype=float)
+
+    if isinstance(data, tuple):
+        tdata: Tuple[NDArrayAny, ...] = tuple(np.array(x) for x in data)
+        lengths = [x.shape[0] for x in tdata]
+        if len(np.unique(lengths)) > 1:
+            raise ValueError(
+                "Data arrays have differing lengths {}, but cluster resampling "
+                "treats each array as a column of one record table.".format(lengths)
+            )
+    else:
+        tdata = (np.array(data),)
+
+    structure = _prepare_clusters(labels, int(tdata[0].shape[0]))
+
+    if statfunction is None:
+        statfunction = np.average
+    elif not callable(statfunction):
+        raise TypeError(
+            "statfunction {} is not callable.  If you tried ".format(statfunction)
+            + "calling a function with arguments here, wrap it in a lambda, "
+            + "eg statfunction=lambda data: myfunction(data, arg)."
+        )
+    assert statfunction is not None
+
+    if method == "abc":
+        raise NotImplementedError(
+            "The ABC method is not supported for cluster bootstrap; use "
+            "method='pi' or method='bca'."
+        )
+    if method not in ("pi", "bca"):
+        raise ValueError("Method {0} is not supported.".format(method))
+    if output not in ("lowhigh", "errorbar"):
+        raise ValueError("Output option {0} is not supported.".format(output))
+    if method == "bca" and structure.k < 2:
+        raise ValueError(
+            "BCa cluster intervals require at least 2 clusters for the "
+            "leave-one-cluster-out acceleration; got {} cluster(s).".format(structure.k)
+        )
+
+    # One RNG stream drives all cluster draws; seeding replays the sequence.
+    rng = np.random.default_rng(seed=seed)
+    stat = np.asarray(
+        [
+            _cluster_replicate_stat(
+                statfunction,
+                tdata,
+                structure,
+                rng.integers(low=0, high=structure.k, size=(structure.k,)),
+                weighting_mode,
+            )
+            for _ in range(n_samples)
+        ]
+    )
+    stat.sort(axis=0)
+
+    if method == "pi":  # Percentile Interval Method
+        avals = alphas
+    else:  # BCa with cluster-level bias and acceleration corrections
+        avals = _avals_bca_cluster(
+            tdata,
+            statfunction,
+            stat,
+            alphas,
+            n_samples,
+            structure,
+            weighting_mode,
+        )
+
+    center = _cluster_observed_stat(statfunction, tdata, structure, weighting_mode)
+    out = _ci_endpoints(stat, avals, output, center)
+
+    if return_dist:
+        return out, stat
+    return out
+
+
+# Descriptive alias for callers that prefer the ``cluster_bootstrap_*`` naming.
+cluster_bootstrap_ci = cluster_ci
+
+
+def cluster_pval(
+    data: DataType,
+    clusters: ClusterLabelsType,
+    statfunction: StatFunction = np.average,
+    compfunction: Callable[[Any], Any] = lambda s: cast(bool, s > 0),
+    n_samples: int = 10000,
+    weighting: Union[str, ClusterWeighting] = "cluster",
+    seed: SeedType = None,
+) -> NumberOrArray:
+    """Cluster-bootstrap probability that ``statfunction`` satisfies
+    ``compfunction``, resampling whole clusters (subjects).
+
+    The weighting semantics are the same as for :func:`cluster_ci`
+    (``"cluster"`` equal cluster weight via the statistic's ``weights``
+    keyword, or ``"record"`` equal record weight).  See :func:`cluster_ci`
+    for details.
+
+    Parameters
+    ----------
+    data: array_like or tuple of array_like
+        Record table, delineated by axis 0.
+    clusters: array_like, shape (N,)
+        Cluster label for each record.
+    statfunction: function, optional
+        Statistic applied to each cluster bootstrap sample (default
+        ``np.average``; must accept ``weights`` for ``weighting="cluster"``).
+    compfunction: function, optional
+        Predicate applied to each replicate statistic (default tests ``> 0``).
+    n_samples: int, optional
+        Number of cluster bootstrap samples (default 10_000).
+    weighting: {"cluster", "record"}, optional
+        Equal-weight unit (default ``"cluster"``).
+    seed: seed type, optional
+        Random replay state.
+
+    Returns
+    -------
+    probability: float or ndarray
+        Fraction of cluster bootstrap replicates satisfying ``compfunction``.
+    """
+    weighting_mode = _normalize_cluster_weighting(weighting)
+
+    if isinstance(data, tuple):
+        tdata: Tuple[NDArrayAny, ...] = tuple(np.array(x) for x in data)
+    else:
+        tdata = (np.array(data),)
+    structure = _prepare_clusters(clusters, int(tdata[0].shape[0]))
+
+    rng = np.random.default_rng(seed=seed)
+    stat = np.asarray(
+        [
+            _cluster_replicate_stat(
+                statfunction,
+                tdata,
+                structure,
+                rng.integers(low=0, high=structure.k, size=(structure.k,)),
+                weighting_mode,
+            )
+            for _ in range(n_samples)
+        ]
+    )
+
+    pval_stat = [compfunction(s) for s in stat]
+    return cast(NumberOrArray, np.mean(pval_stat, axis=0))

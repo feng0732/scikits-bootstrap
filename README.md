@@ -130,3 +130,53 @@ Usage example for python 3.x:
     import scikits.bootstrap as boot
     import numpy as np
     boot.ci(np.random.rand(100), np.average)
+
+Cluster bootstrap (repeated visits / grouped data)
+==================================================
+
+When several records belong to the same subject (or cluster) and are
+correlated, resampling individual rows with `boot.ci` breaks the within-
+cluster association. `boot.cluster_ci` instead resamples whole clusters:
+each bootstrap draw selects as many clusters as there are distinct clusters,
+with replacement, and every record of a selected cluster is included
+together. The BCa bias correction and acceleration (leave-one-cluster-out
+jackknife) and the percentile intervals all use this cluster-level sampling
+distribution, and `seed` replays the exact cluster draws. The original
+row-wise `boot.ci` behavior is unchanged; cluster resampling is also
+available through `boot.ci(..., clusters=cluster_labels)`.
+
+With unequal cluster sizes the unit that receives equal weight must be
+chosen explicitly via `weighting`:
+
+- `weighting="cluster"` (default): each subject/cluster counts equally,
+  regardless of how many visits it has. For `np.average` this is the mean
+  of the cluster means. The statistic must accept a `weights=` keyword
+  (`np.average` does; `np.mean` is adapted automatically for the single
+  array case).
+- `weighting="record"`: each visit/record counts equally; drawn clusters
+  are pooled and any ordinary record-level statistic works. Larger
+  clusters contribute more records, which is the appropriate estimand when
+  records are the sampling unit.
+
+When all clusters have the same size the two weightings agree for the
+mean.
+
+    import scikits.bootstrap as boot
+    import numpy as np
+
+    subjects = np.array([0, 0, 1, 1, 1, 2, 2, 2, 3, 3])
+    values = np.array([1.0, 1.1, 2.0, 2.1, 1.9, 3.0, 3.1, 2.9, 4.0, 4.2])
+
+    # 95% BCa cluster interval, each subject weighted equally
+    boot.cluster_ci(values, subjects, seed=1)
+
+    # Record-equal weighting (pooled visits), percentile interval
+    boot.cluster_ci(values, subjects, method="pi", weighting="record", seed=1)
+
+    # The same engine via ci():
+    boot.ci(values, clusters=subjects, method="pi", seed=1)
+
+The underlying cluster-draw primitives are `boot.cluster_bootstrap_indices`
+(cluster-position draws) and `boot.cluster_bootstrap_record_indices`
+(expanded whole-cluster record indices). `boot.cluster_pval` provides the
+cluster-bootstrap probability analogue of `boot.pval`.
