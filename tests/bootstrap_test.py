@@ -308,6 +308,125 @@ class TestCI:
         assert_allclose(results1[:, 0], results2)
         assert_allclose(results1[:, 1], results3)
 
+    @staticmethod
+    def _matrix_stat(data: np.ndarray) -> np.ndarray:
+        return np.array([np.average(data, axis=0), np.var(data, axis=0)])
+
+    def test_bca_multidim_stat_lowhigh(self) -> None:
+        data = np.random.default_rng(0).normal(size=(15, 2, 3))
+        alpha = (0.1, 0.5, 0.9)
+        results = boot.ci(
+            data, self._matrix_stat, alpha=alpha, n_samples=1000, seed=self.seed
+        )
+        # Output keeps the statistic's own axes after the alpha axis.
+        assert results.shape == (len(alpha), 2, 2, 3)
+        for idx in np.ndindex(2, 2, 3):
+
+            def statfunction(a: np.ndarray, idx: Any = idx) -> Any:
+                return self._matrix_stat(a)[idx]
+
+            scalar = boot.ci(
+                data, statfunction, alpha=alpha, n_samples=1000, seed=self.seed
+            )
+            assert_allclose(results[(slice(None),) + idx], scalar, atol=1e-10)
+
+    def test_bca_multidim_stat_errorbar(self) -> None:
+        data = np.random.default_rng(0).normal(size=(15, 2, 3))
+        alpha = (0.1, 0.5, 0.9)
+        results = boot.ci(
+            data,
+            self._matrix_stat,
+            alpha=alpha,
+            n_samples=1000,
+            seed=self.seed,
+            output="errorbar",
+        )
+        # Errorbar form puts the alpha axis last, keeping the statistic's axes.
+        assert results.shape == (2, 2, 3, len(alpha))
+        for idx in np.ndindex(2, 2, 3):
+
+            def statfunction(a: np.ndarray, idx: Any = idx) -> Any:
+                return self._matrix_stat(a)[idx]
+
+            scalar = boot.ci(
+                data,
+                statfunction,
+                alpha=alpha,
+                n_samples=1000,
+                seed=self.seed,
+                output="errorbar",
+            )
+            # Each position's distances equal the scalar statistic's distances
+            # from that position's value on the actual data.
+            assert_allclose(results[idx], scalar[:, 0], atol=1e-10)
+
+    def test_bca_multidim_stat_keeps_length_one_axes(self) -> None:
+        data = np.random.default_rng(0).normal(size=(15, 2, 3))
+        alpha = (0.1, 0.9)
+
+        def statfunction(a: np.ndarray) -> np.ndarray:
+            return np.array([np.average(a, axis=0)])  # shape (1, 2, 3)
+
+        results = boot.ci(
+            data, statfunction, alpha=alpha, n_samples=1000, seed=self.seed
+        )
+        assert results.shape == (len(alpha), 1, 2, 3)
+        results_err = boot.ci(
+            data,
+            statfunction,
+            alpha=alpha,
+            n_samples=1000,
+            seed=self.seed,
+            output="errorbar",
+        )
+        assert results_err.shape == (1, 2, 3, len(alpha))
+
+    def test_bca_multidim_stat_multialpha_array(self) -> None:
+        data = np.random.default_rng(0).normal(size=(15, 2, 3))
+        alpha = np.array([[0.1, 0.5], [0.9, 0.95]])
+        results = boot.ci(
+            data, self._matrix_stat, alpha=alpha, n_samples=1000, seed=self.seed
+        )
+        assert results.shape == alpha.shape + (2, 2, 3)
+        for idx in np.ndindex(2, 2, 3):
+
+            def statfunction(a: np.ndarray, idx: Any = idx) -> Any:
+                return self._matrix_stat(a)[idx]
+
+            scalar = boot.ci(
+                data, statfunction, alpha=alpha, n_samples=1000, seed=self.seed
+            )
+            assert_allclose(
+                results[(slice(None), slice(None)) + idx], scalar, atol=1e-10
+            )
+
+    def test_pi_multidim_stat_lowhigh(self) -> None:
+        data = np.random.default_rng(0).normal(size=(15, 2, 3))
+        alpha = (0.1, 0.5, 0.9)
+        results = boot.ci(
+            data,
+            self._matrix_stat,
+            alpha=alpha,
+            n_samples=1000,
+            seed=self.seed,
+            method="pi",
+        )
+        assert results.shape == (len(alpha), 2, 2, 3)
+        for idx in np.ndindex(2, 2, 3):
+
+            def statfunction(a: np.ndarray, idx: Any = idx) -> Any:
+                return self._matrix_stat(a)[idx]
+
+            scalar = boot.ci(
+                data,
+                statfunction,
+                alpha=alpha,
+                n_samples=1000,
+                seed=self.seed,
+                method="pi",
+            )
+            assert_allclose(results[(slice(None),) + idx], scalar, atol=1e-10)
+
     def test_multi_fail(self) -> None:  # pragma: no cover
         assert_raises(
             ValueError,

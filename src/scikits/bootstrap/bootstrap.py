@@ -271,6 +271,13 @@ def ci(
         The format of the output. 'lowhigh' gives low and high confidence interval
         values. 'errorbar' gives transposed abs(value-confidence interval value) values
         that are suitable for use with matplotlib's errorbar function. (default='lowhigh')
+
+        If ``statfunction`` returns an array rather than a scalar, the interval axes
+        (one per value of ``alpha``, or one for each axis of ``alpha`` if it is an
+        array) come first for 'lowhigh' and last for 'errorbar', with the statistic's
+        own output axes in between, unchanged: a scalar statistic's result has the
+        interval axes plus a trailing length-one axis in 'errorbar' form, and axes of
+        length one in the statistic's output are preserved in both forms.
     epsilon: float, optional (only for ABC method)
         The step size for finite difference calculations in the ABC method. Ignored for
         all other methods. (default=0.001)
@@ -479,22 +486,50 @@ def ci(
 
     nvals = np.nan_to_num(nvals).astype("int")
 
+    # Shape of the statistic's own output (everything but the bootstrap axis).
+    stat_shape = stat.shape[1:]
+    # Shape of the alpha (percentile) axes. The BCA method returns quantiles for
+    # every alpha at every output position, so ``nvals`` has shape
+    # ``alphas.shape + stat_shape``. The percentile method returns one set of
+    # quantiles, with shape ``alphas.shape``; broadcasting covers both cases.
+    alpha_shape = alphas.shape
+
+    # Select, for each alpha and each output position, the bootstrap sample at
+    # that position's own quantile. Indexing along axis 0 only (leaving every
+    # statistic axis untouched) keeps positions from being mixed together and
+    # preserves axes of length one.
+    nvals = np.asarray(nvals)
+    if method == "pi":
+        # Percentile method: the same quantiles apply at every position.
+        nvals = nvals.reshape(alpha_shape + (1,) * len(stat_shape))
+    nvals_full = np.broadcast_to(nvals, alpha_shape + stat_shape)
+    # ``take_along_axis`` needs indices with the same number of dimensions as
+    # ``stat``, so collapse the alpha axes into one while indexing and restore
+    # them afterwards.
+    n_alpha = int(np.prod(alpha_shape)) if alpha_shape else 1
+    bounds = np.take_along_axis(
+        stat, nvals_full.reshape((n_alpha,) + stat_shape), axis=0
+    ).reshape(alpha_shape + stat_shape)
+
     if output == "lowhigh":
-        if nvals.ndim == 1:
-            # All nvals are the same. Simple broadcasting
-            out: NDArrayAny = stat[nvals]
-        else:
-            # Nvals are different for each data point. Not simple broadcasting.
-            # Each set of nvals along axis 0 corresponds to the data at the same
-            # point in other axes.
-            out = stat[(nvals, np.indices(nvals.shape)[1:].squeeze())]
+        out: NDArrayAny = bounds
     elif output == "errorbar":
-        if nvals.ndim == 1:
-            out = np.abs(statfunction(*tdata) - stat[nvals])[np.newaxis].T  # type: ignore
+        # The errorbar form reports the absolute distance from the statistic
+        # computed on the actual data, matching the low/high values position by
+        # position. As documented, it transposes the result so that the alpha
+        # axis comes last (suitable for matplotlib's errorbar), keeping a
+        # trailing length-one axis for a scalar statistic.
+        err = np.abs(statfunction(*tdata) - bounds)  # type: ignore
+        if len(stat_shape) == 0:
+            # Scalar statistic: the established form is alpha axes followed by
+            # a trailing length-one axis standing in for the statistic.
+            out = err[..., np.newaxis]
         else:
-            out = np.abs(
-                statfunction(*tdata) - stat[(nvals, np.indices(nvals.shape)[1:])]  # type: ignore
-            ).T.squeeze()
+            out = np.moveaxis(
+                err,
+                tuple(range(len(alpha_shape))),
+                tuple(range(-len(alpha_shape), 0)),
+            )
     else:
         raise ValueError("Output option {0} is not supported.".format(output))
 
