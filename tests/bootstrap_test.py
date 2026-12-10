@@ -428,3 +428,124 @@ class TestCI:
         )
         assert_allclose(result, [0.262, 0.936])
         assert_allclose(result, result2)
+
+    def test_pval_joint_relation_constant_per_resample(self) -> None:
+        # Regression test for the joint-probability bug: pval used to sort
+        # every component column independently (stat.sort(axis=0)), which
+        # paired order statistics from different resamples and could negate a
+        # relationship that holds inside every single resample.
+        rng = np.random.default_rng(20261209)
+        x = rng.normal(size=30)
+        const = 7.5
+        y = const - x  # y[i] + x[i] == const for every data index
+
+        def statfun(a: Any, b: Any) -> Any:
+            return np.array([np.mean(a), np.mean(b)])
+
+        def relation(s: Any) -> bool:
+            return abs(s[0] + s[1] - const) < 1e-12
+
+        result = boot.pval(
+            (x, y),
+            statfun,
+            relation,
+            n_samples=2000,
+            seed=self.seed,
+            multi=True,
+        )
+        # Every resampled vector satisfies the relation, so the joint event
+        # has probability exactly 1; the column-sorted code returned 0.
+        assert result == 1.0
+
+        # An event that no resampled vector can satisfy is exactly 0.
+        impossible = boot.pval(
+            (x, y),
+            statfun,
+            lambda s: s[0] + s[1] < const - 100.0,
+            n_samples=2000,
+            seed=self.seed,
+            multi="paired",
+        )
+        assert impossible == 0.0
+
+    def test_pval_joint_matches_paired_resampling_distribution(self) -> None:
+        # For arbitrary jointly-decidable regions, pval must equal the
+        # empirical probability over the very same seeded resamples with the
+        # per-resample statistic vectors kept intact, to within 1e-12.
+        rng_data = np.random.default_rng(42)
+        x = rng_data.normal(size=25)
+        const = 3.0
+        y = const - x
+
+        def statfun(a: Any, b: Any) -> Any:
+            return np.array([np.mean(a), np.mean(b)])
+
+        compfunctions = [
+            lambda s: s[0] < s[1],
+            lambda s: (s[0] > 0) and (s[1] > const / 2),
+            lambda s: (-0.4 < s[0] < 0.4) and (const - 0.5 < s[1] < const + 0.5),
+            lambda s: abs(s[0] - (const - s[1])) < 0.05,
+        ]
+        for seed in (1, 555, self.seed):
+            n_samples = 3000
+            for compfunction in compfunctions:
+                result = boot.pval(
+                    (x, y),
+                    statfun,
+                    compfunction,
+                    n_samples=n_samples,
+                    seed=seed,
+                    multi="paired",
+                )
+
+                # Independent oracle: replay the identical index stream and
+                # evaluate the predicate on each intact joint vector.
+                rng = np.random.default_rng(seed=seed)
+                indices = list(boot.bootstrap_indices(x, n_samples, seed=rng))
+                stats = np.array([statfun(x[i], y[i]) for i in indices])
+                expected = np.mean([compfunction(s) for s in stats])
+
+                assert abs(float(result) - float(expected)) <= 1e-12
+
+    def test_pval_joint_single_array_multicomponent(self) -> None:
+        # A single array whose statistic returns several components also keeps
+        # the components of one resample paired.
+        rng = np.random.default_rng(7)
+        data = rng.normal(size=40)
+
+        def statfun(a: Any) -> Any:
+            return np.array([np.mean(a), np.std(a, ddof=1)])
+
+        def compfunction(s: Any) -> bool:
+            return bool((s[0] > 0) and (s[1] > 0.5))
+
+        seed = 100
+        n_samples = 5000
+        result = boot.pval(data, statfun, compfunction, n_samples=n_samples, seed=seed)
+
+        rng_idx = np.random.default_rng(seed=seed)
+        indices = list(boot.bootstrap_indices(data, n_samples, seed=rng_idx))
+        stats = np.array([statfun(data[i]) for i in indices])
+        expected = np.mean([compfunction(s) for s in stats])
+        assert abs(float(result) - float(expected)) <= 1e-12
+
+    def test_pval_joint_does_not_change_univariate_or_paired_marginals(self) -> None:
+        # The fix must not alter the sampling meaning/results of univariate
+        # pval or of elementwise criteria on paired multi-component input.
+        assert boot.pval(
+            self.data,
+            compfunction=lambda s: 0.8 <= s <= 1.2,
+            n_samples=500,
+            seed=self.seed,
+        ) == pytest.approx(0.368, abs=1e-12)
+        assert boot.pval(self.z, n_samples=500, seed=self.seed) == pytest.approx(
+            0.096, abs=1e-12
+        )
+        result = boot.pval(
+            (self.x, self.y),
+            lambda x, y: np.array([np.average(x), np.average(y)]),
+            lambda s: s <= 3,
+            n_samples=500,
+            seed=self.seed,
+        )
+        assert_allclose(result, [0.262, 0.936], atol=1e-12)

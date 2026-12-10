@@ -802,6 +802,13 @@ def pval(
     satisfies the the criteria function ``compfunction``. Data points are assumed to
     be delineated by axis 0.
 
+    Each bootstrap resample is evaluated as a whole: if ``statfunction`` returns a
+    multi-component vector, all of its components come from the same resample and are
+    passed together to ``compfunction`` as that single vector, so joint relationships
+    between components (such as constant ratios or sums) are preserved.  The returned
+    probability is the fraction of resampled statistic vectors for which
+    ``compfunction`` is true.
+
     Parameters
     ----------
     data: array_like, shape (N, ...) OR tuple of array_like all with shape (N, ...)
@@ -856,8 +863,13 @@ def pval(
     stat: NDArrayAny = np.array(
         [statfunction(*(x[indices] for x in tdata)) for indices in bootindices]
     )
-    stat.sort(axis=0)
-
+    # Each row of ``stat`` is the (possibly multi-component) statistic vector
+    # produced by a *single* bootstrap resample, so the components within a row
+    # are jointly dependent and must stay paired.  Sorting along axis 0 sorts
+    # every component column independently, pairing order statistics taken from
+    # different resamples; that corrupts any criterion depending on the joint
+    # relationship between components (e.g. ``s[0] + s[1] == const``).  Such a
+    # sort is only appropriate for marginal quantiles in ``ci``, not here.
     pval_stat = [compfunction(s) for s in stat]
     # print pval_stat
     return cast(
