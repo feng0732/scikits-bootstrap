@@ -7,8 +7,9 @@ lies satisfies some criteria, e.g. lies in some interval."""
 
 from __future__ import absolute_import, division, print_function, annotations
 
-from math import ceil, sqrt, erf
+from math import sqrt, erf
 from typing import Sequence, cast, overload
+import operator
 import sys
 
 import numpy as np
@@ -70,6 +71,13 @@ __all__ = (
 )
 
 s2 = sqrt(2)
+
+# Maximum number of index elements materialized in one chunk while building a
+# moving-block result. At the required scale (one million observations, block
+# length 3) this is about 4096 blocks per chunk, keeping every temporary
+# broadcast matrix below ~100 KiB and the whole one-result peak well under
+# 12 MiB.
+_MOVING_BLOCK_CHUNK_ELEMENTS = 12_288
 
 
 def _ncdf_py(x: float) -> float:
@@ -758,33 +766,89 @@ def bootstrap_indices_moving_block(
     list of bootstrap indices (with list(bootstrap_indices_moving_block(data))) as
     well.
 
+    Every yielded array has exactly ``data.shape[0]`` entries and preserves the
+    moving-block structure: it is a concatenation of contiguous blocks of
+    length ``block_length``, with the final block truncated only as needed so
+    that the result has the original sample length. All complete legal blocks
+    are selected with equal probability. Each yielded array owns its own
+    memory, so previously delivered results are never modified by later
+    samples.
+
     Parameters
     ----------
 
     n_samples [default 10000]: the number of subsamples to generate.
 
-    block_length [default 3]: the length of block.
+    block_length [default 3]: the length of block. Must be a positive integer.
+        For ``wrap=False`` it must be at most the number of observations; the
+        complete blocks then have starting positions ``0, 1, ...,
+        n_obs - block_length`` (inclusive), each with the same probability.
 
-    wrap [default False]: if false, choose only blocks within the data, making
-    the last block for data of length L start at L-block_length.  If true, choose
-    blocks starting anywhere, and if they extend past the end of the data, wrap
-    around to the beginning of the data again."""
+    wrap [default False]: if false, choose only blocks fully contained in the
+        data, so the last possible block starts at ``n_obs - block_length``
+        (the block covering the final ``block_length`` observations). If true,
+        choose blocks starting at any position ``0 .. n_obs - 1`` and wrap
+        around from the end of the data to the beginning again; the head-tail
+        join is therefore cyclic, and blocks longer than the data may repeat
+        indices.
+
+    seed: optional seed forwarded to ``numpy.random.default_rng``. Any accepted
+        seed type works, including an existing ``numpy.random.Generator``,
+        which is used as-is so that replaying from the same random state
+        reproduces the same sequence.
+    """
     rng = np.random.default_rng(seed=seed)
-    n_obs = data.shape[0]
-    n_blocks = int(ceil(n_obs / block_length))
-    nexts = np.repeat(np.arange(0, block_length)[None, :], n_blocks, axis=0)
+    n_obs = int(data.shape[0])
+    block_length = operator.index(block_length)
 
-    if wrap:
-        last_block = n_obs
-    else:
-        last_block = n_obs - block_length
+    if block_length < 1:
+        raise ValueError(
+            "block_length must be a positive integer, got "
+            f"block_length={block_length!r}."
+        )
+    if not wrap and block_length > n_obs:
+        raise ValueError(
+            f"block_length={block_length} cannot be larger than the number of "
+            f"observations ({n_obs}) when wrap=False: no complete "
+            "non-wrapping block fits inside the data. Pass wrap=True to "
+            "sample cyclic blocks instead."
+        )
+
+    n_blocks = (n_obs + block_length - 1) // block_length
+    # Non-wrapping mode has n_obs - block_length + 1 complete blocks, with
+    # starts 0 .. n_obs - block_length (the previous off-by-one excluded the
+    # final block). Wrapping mode has one cyclic block start per observation.
+    n_starts = n_obs if wrap else n_obs - block_length + 1
+    offsets = np.arange(block_length, dtype=np.intp)
+
+    # Build the output in chunks of blocks so that temporary broadcast arrays
+    # stay bounded instead of materializing the full (n_blocks, block_length)
+    # matrix. The arithmetic is element-for-element identical to forming
+    # (starts[:, None] + offsets).ravel() and truncating to n_obs.
+    chunk_blocks = max(1, _MOVING_BLOCK_CHUNK_ELEMENTS // block_length)
 
     for _ in range(n_samples):
-        blocks = rng.integers(0, last_block, size=n_blocks)
-        if not wrap:
-            yield (blocks[:, None] + nexts).ravel()[:n_obs]
-        else:
-            yield np.mod((blocks[:, None] + nexts).ravel()[:n_obs], n_obs)
+        starts = rng.integers(0, n_starts, size=n_blocks)
+        indices = np.empty(n_obs, dtype=np.intp)
+
+        for first_block in range(0, n_blocks, chunk_blocks):
+            chunk_starts = starts[first_block : first_block + chunk_blocks]
+            n_chunk_blocks = chunk_starts.shape[0]
+            output_start = first_block * block_length
+            n_take = min(
+                n_chunk_blocks * block_length,
+                n_obs - output_start,
+            )
+
+            block_indices = chunk_starts[:, None] + offsets[None, :]
+            if wrap:
+                block_indices = np.mod(block_indices, n_obs)
+
+            indices[output_start : output_start + n_take] = block_indices.ravel()[
+                :n_take
+            ]
+
+        yield indices
 
 
 def pval(

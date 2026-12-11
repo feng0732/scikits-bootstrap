@@ -2,7 +2,7 @@ from typing import Any, Sequence
 
 import scikits.bootstrap as boot
 import numpy as np
-from numpy.testing import assert_raises, assert_allclose
+from numpy.testing import assert_raises, assert_allclose, assert_array_equal
 import pytest
 
 from scikits.bootstrap.bootstrap import InstabilityWarning
@@ -92,8 +92,11 @@ class TestCI:
                 )
             ]
         )
+        # With the corrected inclusive start range (0 .. n-block_length), the
+        # first sample now draws the terminal block start 2 as its second
+        # block, producing [1, 2, 3, 2, 3].
         assert_allclose(
-            indices, np.array([[0, 1, 2, 1, 2], [0, 1, 2, 0, 1], [1, 2, 3, 1, 2]])
+            indices, np.array([[1, 2, 3, 2, 3], [0, 1, 2, 0, 1], [1, 2, 3, 1, 2]])
         )
 
     def test_bootstrap_indices_moving_block_wrap(self) -> None:
@@ -106,6 +109,179 @@ class TestCI:
             ]
         )
         assert_allclose(indices, np.array([[1, 2, 3, 2], [0, 1, 2, 0], [2, 3, 0, 2]]))
+
+    def test_bootstrap_indices_moving_block_all_starts_equal_probability(self) -> None:
+        # Regression for the off-by-one that never sampled the final complete
+        # block start n - block_length.
+        n_obs, block_length = 12, 4
+        n_starts = n_obs - block_length + 1
+        n_samples = 30000
+        n_blocks = int(np.ceil(n_obs / block_length))
+        counts = np.zeros(n_starts, dtype=np.int64)
+        gen = boot.bootstrap_indices_moving_block(
+            np.arange(n_obs),
+            n_samples=n_samples,
+            block_length=block_length,
+            wrap=False,
+            seed=self.seed,
+        )
+        for indices in gen:
+            assert indices.shape == (n_obs,)
+            for k in range(n_blocks):
+                counts[int(indices[k * block_length])] += 1
+
+        # Every complete legal block, including the terminal block starting at
+        # n_obs - block_length, must be drawn.
+        assert np.all(counts > 0), counts
+        expected = n_samples * n_blocks / n_starts
+        # Generous band around the multinomial expectation (~10k draws/start);
+        # the fixed seed makes this deterministic and the band is far wider
+        # than sampling noise.
+        assert np.all(np.abs(counts - expected) < 0.15 * expected), counts
+
+    def test_bootstrap_indices_moving_block_structure_and_length(self) -> None:
+        for n_obs in range(1, 16):
+            for block_length in range(1, n_obs + 1):
+                for wrap in (False, True):
+                    rows = list(
+                        boot.bootstrap_indices_moving_block(
+                            np.arange(n_obs),
+                            n_samples=25,
+                            block_length=block_length,
+                            wrap=wrap,
+                            seed=self.seed + n_obs * 100 + block_length,
+                        )
+                    )
+                    assert len(rows) == 25
+                    n_blocks = int(np.ceil(n_obs / block_length))
+                    for indices in rows:
+                        assert indices.shape == (n_obs,)
+                        assert indices.dtype.kind in "iu"
+                        for k in range(n_blocks):
+                            start_pos = k * block_length
+                            seg_len = min(block_length, n_obs - start_pos)
+                            segment = indices[start_pos : start_pos + seg_len]
+                            anchor = int(indices[start_pos])
+                            if wrap:
+                                assert anchor < n_obs
+                                expected_segment = (anchor + np.arange(seg_len)) % n_obs
+                            else:
+                                assert anchor <= n_obs - block_length
+                                expected_segment = anchor + np.arange(seg_len)
+                                assert int(segment[-1]) < n_obs
+                            assert_array_equal(segment, expected_segment)
+
+    def test_bootstrap_indices_moving_block_block_equals_data_length(self) -> None:
+        # A single block as long as the whole series is a legal block length
+        # and used to raise ValueError("high <= 0").
+        rows = list(
+            boot.bootstrap_indices_moving_block(
+                np.arange(7), n_samples=4, block_length=7, wrap=False, seed=5
+            )
+        )
+        assert len(rows) == 4
+        for indices in rows:
+            assert_array_equal(indices, np.arange(7))
+
+    def test_bootstrap_indices_moving_block_wrap_longer_than_data(self) -> None:
+        n_obs, block_length = 5, 8
+        rows = list(
+            boot.bootstrap_indices_moving_block(
+                np.arange(n_obs),
+                n_samples=50,
+                block_length=block_length,
+                wrap=True,
+                seed=3,
+            )
+        )
+        assert len(rows) == 50
+        for indices in rows:
+            assert indices.shape == (n_obs,)
+            anchor = int(indices[0])
+            assert_array_equal(indices, (anchor + np.arange(n_obs)) % n_obs)
+
+    @pytest.mark.parametrize("bad_block_length", [0, -1, -10])
+    def test_bootstrap_indices_moving_block_invalid_block_length(
+        self, bad_block_length: int
+    ) -> None:
+        with pytest.raises(ValueError, match="block_length"):
+            list(
+                boot.bootstrap_indices_moving_block(
+                    np.arange(10),
+                    n_samples=1,
+                    block_length=bad_block_length,
+                )
+            )
+
+    def test_bootstrap_indices_moving_block_block_too_long_nonwrap(self) -> None:
+        with pytest.raises(ValueError, match="wrap=True"):
+            next(
+                boot.bootstrap_indices_moving_block(
+                    np.arange(5), n_samples=1, block_length=6, wrap=False
+                )
+            )
+
+    def test_bootstrap_indices_moving_block_seed_replay(self) -> None:
+        data = np.arange(20)
+        kwargs = dict(n_samples=5, block_length=3)
+        first = list(
+            boot.bootstrap_indices_moving_block(data, seed=self.seed, **kwargs)
+        )
+        second = list(
+            boot.bootstrap_indices_moving_block(data, seed=self.seed, **kwargs)
+        )
+        for a, b in zip(first, second):
+            assert_array_equal(a, b)
+
+        # An existing Generator is forwarded unchanged and replays from the
+        # same random state.
+        rng_a = np.random.default_rng(self.seed)
+        rng_b = np.random.default_rng(self.seed)
+        via_rng_a = list(
+            boot.bootstrap_indices_moving_block(data, seed=rng_a, **kwargs)
+        )
+        via_rng_b = list(
+            boot.bootstrap_indices_moving_block(data, seed=rng_b, **kwargs)
+        )
+        for a, b in zip(via_rng_a, via_rng_b):
+            assert_array_equal(a, b)
+        for a, b in zip(first, via_rng_a):
+            assert_array_equal(a, b)
+
+    def test_bootstrap_indices_moving_block_results_not_aliased(self) -> None:
+        gen = boot.bootstrap_indices_moving_block(
+            np.arange(100), n_samples=6, block_length=4, seed=11
+        )
+        delivered = [next(gen)]
+        snapshot = delivered[0].copy()
+        delivered.append(next(gen))
+        assert not np.shares_memory(delivered[0], delivered[1])
+        delivered.extend(list(gen))
+        assert len(delivered) == 6
+        # Already delivered index results must not be rewritten by later draws.
+        assert_array_equal(delivered[0], snapshot)
+        for row in delivered[1:]:
+            assert not np.shares_memory(delivered[0], row)
+
+    def test_bootstrap_indices_moving_block_memory_bound(self) -> None:
+        import tracemalloc
+
+        n_obs = 1_000_000
+        data = np.arange(n_obs, dtype=np.int64)
+        tracemalloc.start()
+        try:
+            gen = boot.bootstrap_indices_moving_block(
+                data, n_samples=1, block_length=3, wrap=False, seed=0
+            )
+            indices = next(gen)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert indices.shape == (n_obs,)
+        assert peak < 12 * 1024 * 1024, (
+            f"one moving-block result peaked at {peak / 1024 / 1024:.2f} MiB, "
+            "which exceeds the 12 MiB limit"
+        )
 
     def test_jackknife_indices(self) -> None:
         indices = np.array([x for x in boot.jackknife_indices(np.array([1, 2, 3]))])
